@@ -17,20 +17,36 @@ IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.JPG', '.JPEG', '.PNG'}
 
 def setup_logging(log_file: Optional[str] = None) -> logging.Logger:
     logger = logging.getLogger('photo_organizer')
-    logger.setLevel(logging.INFO)
 
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
 
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(formatter)
-    logger.addHandler(console_handler)
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(formatter)
+        logger.addHandler(console_handler)
 
     if log_file:
-        file_handler = logging.FileHandler(log_file, encoding='utf-8')
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
+        file_handler_exists = any(
+            isinstance(h, logging.FileHandler) and getattr(h, 'baseFilename', None) == os.path.abspath(log_file)
+            for h in logger.handlers
+        )
+        if not file_handler_exists:
+            formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+            file_handler = logging.FileHandler(log_file, encoding='utf-8')
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
 
     return logger
+
+
+def is_valid_jpeg(filepath: str) -> bool:
+    try:
+        with open(filepath, 'rb') as f:
+            header = f.read(2)
+        return len(header) >= 2 and header == b'\xff\xd8'
+    except (IOError, OSError):
+        return False
 
 
 def read_exif_datetime(filepath: str) -> Optional[datetime]:
@@ -47,7 +63,7 @@ def _read_jpeg_exif(filepath: str) -> Optional[datetime]:
     except (IOError, OSError):
         return None
 
-    if data[:2] != b'\xff\xd8':
+    if len(data) < 2 or data[:2] != b'\xff\xd8':
         return None
 
     offset = 2
@@ -137,13 +153,30 @@ def _parse_tiff_datetime(data: bytes, tiff_offset: int) -> Optional[datetime]:
     return None
 
 
-def get_file_datetime(filepath: str) -> datetime:
+def get_file_datetime(filepath: str) -> Tuple[Optional[datetime], str]:
+    ext = os.path.splitext(filepath)[1].lower()
+
+    if ext in ('.jpg', '.jpeg'):
+        if not is_valid_jpeg(filepath):
+            return None, 'corrupt'
+        exif_dt = read_exif_datetime(filepath)
+        if exif_dt:
+            return exif_dt, 'exif'
+        try:
+            mtime = os.path.getmtime(filepath)
+            return datetime.fromtimestamp(mtime), 'mtime'
+        except OSError:
+            return None, 'error'
+
     exif_dt = read_exif_datetime(filepath)
     if exif_dt:
-        return exif_dt
+        return exif_dt, 'exif'
 
-    mtime = os.path.getmtime(filepath)
-    return datetime.fromtimestamp(mtime)
+    try:
+        mtime = os.path.getmtime(filepath)
+        return datetime.fromtimestamp(mtime), 'mtime'
+    except OSError:
+        return None, 'error'
 
 
 def get_image_files(directory: str) -> List[str]:
@@ -175,6 +208,146 @@ def resolve_conflict(target_dir: str, base_name: str, ext: str) -> str:
     return candidate
 
 
+def scan_photos(
+    source_dir: str,
+    target_dir: Optional[str] = None,
+    date_format: str = '%Y-%m-%d',
+    logger: Optional[logging.Logger] = None,
+) -> Dict:
+    if logger is None:
+        logger = setup_logging()
+
+    source_dir = os.path.abspath(source_dir)
+    if target_dir is None:
+        target_dir = source_dir
+    else:
+        target_dir = os.path.abspath(target_dir)
+
+    image_files = get_image_files(source_dir)
+
+    total_count = len(image_files)
+    ext_stats: Dict[str, int] = {}
+    exif_count = 0
+    mtime_count = 0
+    skipped_count = 0
+    skipped_files: List[Dict] = []
+    date_dirs: Dict[str, int] = {}
+    name_tracker: Dict[str, int] = {}
+    potential_conflicts = 0
+    file_details: List[Dict] = []
+
+    for filepath in image_files:
+        ext = os.path.splitext(filepath)[1].lower()
+        ext_stats[ext] = ext_stats.get(ext, 0) + 1
+
+        try:
+            dt, time_source = get_file_datetime(filepath)
+        except Exception as e:
+            skipped_count += 1
+            skipped_files.append({
+                'source': filepath,
+                'reason': f"无法读取文件时间: {e}",
+            })
+            file_details.append({
+                'source': filepath,
+                'time_source': 'error',
+                'target_dir': '',
+                'target_filename': '',
+                'conflict': False,
+            })
+            if logger:
+                logger.warning(f"跳过文件 (无法读取时间): {filepath} - {e}")
+            continue
+
+        if dt is None:
+            skipped_count += 1
+            skipped_files.append({
+                'source': filepath,
+                'reason': '无法获取有效时间',
+            })
+            file_details.append({
+                'source': filepath,
+                'time_source': 'error',
+                'target_dir': '',
+                'target_filename': '',
+                'conflict': False,
+            })
+            if logger:
+                logger.warning(f"跳过文件 (无有效时间): {filepath}")
+            continue
+
+        if time_source == 'exif':
+            exif_count += 1
+        else:
+            mtime_count += 1
+
+        date_dir_name = get_date_dir(dt, date_format)
+        date_dirs[date_dir_name] = date_dirs.get(date_dir_name, 0) + 1
+
+        target_date_dir = os.path.join(target_dir, date_dir_name)
+        base_name = f"{dt.strftime('%Y%m%d_%H%M%S')}"
+        new_filename = f"{base_name}{ext.lower()}"
+
+        name_key = os.path.join(date_dir_name, new_filename)
+        name_tracker[name_key] = name_tracker.get(name_key, 0) + 1
+
+        has_conflict = name_tracker[name_key] > 1
+        if has_conflict:
+            potential_conflicts += 1
+
+        if name_tracker[name_key] > 1:
+            conflict_suffix = f"_{name_tracker[name_key] - 1}"
+            final_filename = f"{base_name}{conflict_suffix}{ext.lower()}"
+        else:
+            final_filename = new_filename
+
+        file_details.append({
+            'source': filepath,
+            'time_source': time_source,
+            'target_dir': date_dir_name,
+            'target_filename': final_filename,
+            'conflict': has_conflict,
+        })
+
+    report = {
+        'total_count': total_count,
+        'extension_stats': ext_stats,
+        'exif_count': exif_count,
+        'mtime_count': mtime_count,
+        'skipped_count': skipped_count,
+        'skipped_files': skipped_files,
+        'date_dir_count': len(date_dirs),
+        'date_dirs': date_dirs,
+        'potential_conflicts': potential_conflicts,
+        'files': file_details,
+    }
+
+    return report
+
+
+def print_scan_report(report: Dict, logger: Optional[logging.Logger] = None):
+    if logger is None:
+        logger = setup_logging()
+
+    logger.info("=" * 50)
+    logger.info("扫描报告")
+    logger.info("=" * 50)
+    logger.info(f"图片总数: {report['total_count']}")
+    logger.info(f"按扩展名统计: {json.dumps(report['extension_stats'], ensure_ascii=False)}")
+    logger.info(f"EXIF 时间可读取: {report['exif_count']}")
+    logger.info(f"文件修改时间回退: {report['mtime_count']}")
+    logger.info(f"跳过文件数: {report['skipped_count']}")
+    logger.info(f"预计日期目录数: {report['date_dir_count']}")
+    logger.info(f"潜在重名冲突: {report['potential_conflicts']}")
+
+    if report['skipped_files']:
+        logger.info("跳过的文件:")
+        for sf in report['skipped_files']:
+            logger.info(f"  - {sf['source']}: {sf['reason']}")
+
+    logger.info("=" * 50)
+
+
 def organize_photos(
     source_dir: str,
     target_dir: Optional[str] = None,
@@ -200,17 +373,34 @@ def organize_photos(
     image_files = get_image_files(source_dir)
     if not image_files:
         logger.warning("未找到图片文件")
-        return {'success': True, 'moved': [], 'count': 0}
+        return {'success': True, 'moved': [], 'count': 0, 'skipped': 0}
 
     logger.info(f"找到 {len(image_files)} 个图片文件")
 
     date_groups: Dict[str, List[Tuple[str, datetime]]] = {}
+    skipped_count = 0
+    skipped_files: List[Dict] = []
+
     for filepath in image_files:
         try:
-            dt = get_file_datetime(filepath)
+            dt, time_source = get_file_datetime(filepath)
+            if dt is None:
+                skipped_count += 1
+                skipped_files.append({
+                    'source': filepath,
+                    'reason': '无法获取有效时间',
+                })
+                logger.warning(f"跳过文件 (无有效时间): {filepath}")
+                continue
         except Exception as e:
-            logger.warning(f"无法读取文件时间 {filepath}: {e}")
+            skipped_count += 1
+            skipped_files.append({
+                'source': filepath,
+                'reason': str(e),
+            })
+            logger.warning(f"跳过文件 (异常): {filepath} - {e}")
             continue
+
         date_dir = get_date_dir(dt, date_format)
         if date_dir not in date_groups:
             date_groups[date_dir] = []
@@ -231,10 +421,19 @@ def organize_photos(
             ext = os.path.splitext(filepath)[1]
             base_name = f"{dt.strftime('%Y%m%d_%H%M%S')}_{idx:04d}"
 
-            if date_dir == os.path.basename(os.path.dirname(filepath)):
-                new_filename = resolve_conflict(os.path.dirname(filepath), base_name, ext.lower())
-            else:
-                new_filename = resolve_conflict(target_date_dir, base_name, ext.lower())
+            try:
+                if date_dir == os.path.basename(os.path.dirname(filepath)):
+                    new_filename = resolve_conflict(os.path.dirname(filepath), base_name, ext.lower())
+                else:
+                    new_filename = resolve_conflict(target_date_dir, base_name, ext.lower())
+            except Exception as e:
+                skipped_count += 1
+                skipped_files.append({
+                    'source': filepath,
+                    'reason': f"冲突解析失败: {e}",
+                })
+                logger.warning(f"跳过文件 (冲突解析失败): {filepath} - {e}")
+                continue
 
             new_filepath = os.path.join(target_date_dir, new_filename)
 
@@ -283,10 +482,12 @@ def organize_photos(
         'success': True,
         'moved': moved_files,
         'count': len(moved_files),
+        'skipped': skipped_count,
+        'skipped_files': skipped_files,
         'dry_run': dry_run,
     }
 
-    logger.info(f"{'预览: ' if dry_run else ''}共处理 {len(moved_files)} 个文件")
+    logger.info(f"{'预览: ' if dry_run else ''}共处理 {len(moved_files)} 个文件，跳过 {skipped_count} 个文件")
 
     return result
 
@@ -356,6 +557,7 @@ def main():
   %(prog)s ./photos --dry-run            # 预览整理效果
   %(prog)s ./photos -o ./organized       # 整理到指定输出目录
   %(prog)s ./photos --copy               # 复制模式（不移动原文件）
+  %(prog)s ./photos --report-file report.json  # 导出扫描报告
   %(prog)s --undo undo_20240101.json     # 执行撤销操作
         """
     )
@@ -368,6 +570,7 @@ def main():
     parser.add_argument('--undo', help='从指定的撤销清单文件执行撤销操作')
     parser.add_argument('--log-file', help='日志文件路径')
     parser.add_argument('--undo-file', help='自定义撤销清单输出路径')
+    parser.add_argument('--report-file', help='扫描报告导出为 JSON 文件')
 
     args = parser.parse_args()
 
@@ -384,6 +587,19 @@ def main():
 
     if args.dry_run:
         logger.info("=== 预览模式 (dry-run) ===")
+
+    if args.report_file:
+        logger.info("正在扫描图片...")
+        report = scan_photos(
+            source_dir=args.source,
+            target_dir=args.output,
+            date_format=args.date_format,
+            logger=logger,
+        )
+        print_scan_report(report, logger)
+        with open(args.report_file, 'w', encoding='utf-8') as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+        logger.info(f"扫描报告已导出到: {args.report_file}")
 
     undo_file = args.undo_file
     if not undo_file and not args.dry_run:
